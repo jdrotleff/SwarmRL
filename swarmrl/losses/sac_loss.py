@@ -284,6 +284,44 @@ def _apply_polyak_update(live_params, target_params, tau: float):
     )
 
 
+@partial(jax.jit, static_argnums=(1, 3, 5, 7))
+def _sac_train_step(
+    model_state: Any,
+    model: Any,
+    target_critic_params: Any,
+    value_function_call: Any,
+    sampling_strategy: Any,
+    target_entropy: float | None,
+    episode_data: dict[str, Any],
+    polyak_tau: float,
+) -> tuple[Any, Any, dict[str, jax.Array]]:
+    """
+    One full SAC update as a single XLA program: loss and gradients (as in
+    get_sac_grads), the optimizer step (TrainState.apply_gradients) and the
+    Polyak update of the target critic.
+
+    Run separately, the optimizer step was not compiled and dispatched every
+    optax operation on its own, which cost about a tenth of the update time.
+    """
+    loss_grad_fn = jax.value_and_grad(sac_loss_fn, argnums=0, has_aux=True)
+    (_, metrics), grads = loss_grad_fn(
+        model_state.params,
+        model,
+        target_critic_params,
+        value_function_call,
+        sampling_strategy,
+        target_entropy,
+        episode_data,
+    )
+    new_model_state = model_state.apply_gradients(grads=grads)
+    new_target_critic_params = jax.tree_util.tree_map(
+        lambda live, target: polyak_tau * live + (1.0 - polyak_tau) * target,
+        new_model_state.params,
+        target_critic_params,
+    )
+    return new_model_state, new_target_critic_params, metrics
+
+
 class SoftActorCriticLoss(Loss):
     """
     Implements the loss function for the Soft Actor-Critic (SAC) algorithm.
@@ -329,21 +367,19 @@ class SoftActorCriticLoss(Loss):
         episode_data : dict
             Sampled transition batch returned by ReplayBuffer.sample().
         """
-        (total_loss, metrics), grads = get_sac_grads(
-            network.model_state.params,
+        (
+            network.model_state,
+            network.target_params["critic"],
+            metrics,
+        ) = _sac_train_step(
+            network.model_state,
             network.model,
             network.target_params["critic"],
             self.value_function.__call__,
             self.sampling_strategy,
             self.target_entropy,
             episode_data,
-        )
-
-        network.model_state = network.model_state.apply_gradients(grads=grads)
-        network.target_params["critic"] = _apply_polyak_update(
-            network.model_state.params,
-            network.target_params["critic"],
-            self.polyak_tau,
+            float(self.polyak_tau),
         )
 
         return metrics

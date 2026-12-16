@@ -1,6 +1,7 @@
 """SAC agent with replay-buffer based off-policy updates."""
 
 import typing
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -25,6 +26,62 @@ from swarmrl.utils.storage_utils import (
     TransitionStorageConfig,
     TransitionTrajectoryStorage,
 )
+
+
+@partial(jax.jit, static_argnums=(0, 6, 7))
+def _sample_policy_action(
+    model,
+    params,
+    sampling_strategy,
+    feature_data,
+    network_key,
+    sample_key,
+    deployment_mode: bool,
+    log_std_config: typing.Optional[tuple],
+):
+    """
+    Compiled policy step of ``SACAgent.calc_action``: actor forward pass, the
+    optional log_std metrics and action sampling in one XLA program.
+
+    Running these eagerly dispatched every Flax/JAX operation separately, which
+    dominated the cost of selecting an action (tens of ms for a small GNN).
+
+    log_std_config is ``(action_dimension, log_std_min, log_std_max, no_squash)``
+    when the log_std metrics are wanted, else ``None``.
+    """
+    logits = model.apply(
+        {"params": params},
+        rng_key=network_key,
+        method=model.actor,
+        feature_data=feature_data,
+    )
+    metrics = {}
+    if log_std_config is not None:
+        action_dim, log_std_min, log_std_max, no_squash = log_std_config
+        # Latest (not averaged) per-step snapshot. Tracks whether the actor's
+        # learned std has saturated against log_std_max -- see
+        # scripts/studies/probe_actor_log_std.py. Mirrors the sampling
+        # strategy's own two-sided softplus soft_clip() onto
+        # [log_std_min, log_std_max] (see gaussian_distribution.py) -- must
+        # match here or this metric stops reflecting what the actor samples.
+        log_std_raw = logits[..., action_dim:]
+        if no_squash:
+            log_std_squashed = log_std_raw
+        else:
+            log_std_squashed = soft_clip(log_std_raw, log_std_min, log_std_max)
+        metrics = {
+            "log_std_mean": jnp.mean(log_std_squashed),
+            "log_std_max": jnp.max(log_std_squashed),
+            "log_std_raw_mean": jnp.mean(log_std_raw),
+            "log_std_raw_abs_max": jnp.max(jnp.abs(log_std_raw)),
+        }
+    actions, _ = sampling_strategy(
+        logits=logits,
+        rng_key=sample_key,
+        calculate_log_probs=False,
+        deployment_mode=deployment_mode,
+    )
+    return actions, metrics
 
 
 class SACAgent(Agent):
@@ -267,12 +324,7 @@ class SACAgent(Agent):
                     "Using policy network actions now.",
                 )
                 self._logged_policy_start = True
-            logits_jax = self.network.model.apply(
-                {"params": self.network.model_state.params},
-                rng_key=network_key,
-                method=self.network.model.actor,
-                **state_inputs,
-            )
+            log_std_config = None
             if self.training_metrics_enabled:
                 action_dim = getattr(self.sampling_strategy, "action_dimension", None)
                 log_std_min = getattr(self.sampling_strategy, "log_std_min", None)
@@ -282,46 +334,29 @@ class SACAgent(Agent):
                     and log_std_min is not None
                     and log_std_max is not None
                 ):
-                    # Latest (not averaged) per-step snapshot, matching the
-                    # other lightweight metrics here. Tracks whether the
-                    # actor's learned std has saturated against log_std_max
-                    # -- see scripts/studies/probe_actor_log_std.py, which
-                    # found this pinned at the ceiling (zero variance, every
-                    # dimension) within ~2000 episodes of a 20k-episode run
-                    # and never recovering, independent of alpha's schedule.
-                    # Mirrors the sampling strategy's own two-sided softplus
-                    # soft_clip() onto [log_std_min, log_std_max] (see
-                    # gaussian_distribution.py) -- must match here or this
-                    # metric silently stops reflecting what the actor
-                    # actually samples.
-                    log_std_raw = logits_jax[..., action_dim:]
-                    no_squash = getattr(
-                        self.sampling_strategy, "log_std_no_squash", False
+                    log_std_config = (
+                        int(action_dim),
+                        float(log_std_min),
+                        float(log_std_max),
+                        bool(
+                            getattr(self.sampling_strategy, "log_std_no_squash", False)
+                        ),
                     )
-                    if no_squash:
-                        log_std_squashed = log_std_raw
-                    else:
-                        log_std_squashed = soft_clip(
-                            log_std_raw, log_std_min, log_std_max
-                        )
-                    self._last_update_metrics["log_std_mean"] = float(
-                        jnp.mean(log_std_squashed)
-                    )
-                    self._last_update_metrics["log_std_max"] = float(
-                        jnp.max(log_std_squashed)
-                    )
-                    self._last_update_metrics["log_std_raw_mean"] = float(
-                        jnp.mean(log_std_raw)
-                    )
-                    self._last_update_metrics["log_std_raw_abs_max"] = float(
-                        jnp.max(jnp.abs(log_std_raw))
-                    )
-            actions_jax, _ = self.sampling_strategy(
-                logits=logits_jax,
-                rng_key=sample_key,
-                calculate_log_probs=False,
-                deployment_mode=not self.train,
+            actions_jax, log_std_metrics = _sample_policy_action(
+                self.network.model,
+                self.network.model_state.params,
+                self.sampling_strategy,
+                state_inputs["feature_data"],
+                network_key,
+                sample_key,
+                not self.train,
+                log_std_config,
             )
+            if log_std_metrics:
+                self._last_update_metrics.update({
+                    key: float(value)
+                    for key, value in jax.device_get(log_std_metrics).items()
+                })
 
         action_np = np.asarray(jax.device_get(actions_jax))
         if action_np.ndim == 1:
@@ -439,17 +474,20 @@ class SACAgent(Agent):
 
             # 3. Compute loss and immediately apply updates
             metrics = self.loss.compute_loss(self.network, batch)
-            if self.training_metrics_enabled:
-                # Merge, not replace: calc_action() stashes log_std_mean/max
-                # into this same dict on every action selection, and a plain
-                # reassignment here would silently wipe those out again
-                # before the episode ends.
-                self._last_update_metrics.update({
-                    key: float(np.asarray(value))
-                    for key, value in metrics.items()
-                    if np.asarray(value).ndim == 0
-                })
             logger.debug(metrics)
+
+        if self.training_metrics_enabled:
+            # Only the last step's metrics survive the loop, so they are read
+            # back from the device once per update instead of once per step.
+            # Merge, not replace: calc_action() stashes log_std_mean/max into
+            # this same dict on every action selection, and a plain
+            # reassignment here would silently wipe those out again before
+            # the episode ends.
+            self._last_update_metrics.update({
+                key: float(np.asarray(value))
+                for key, value in jax.device_get(metrics).items()
+                if np.asarray(value).ndim == 0
+            })
 
         return self._last_reward, killed
 
